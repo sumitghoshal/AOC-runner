@@ -1,233 +1,167 @@
+import os
+from pathlib import Path
+from datetime import datetime, timezone
+import requests
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
-name: Automated Code Quality Report
+OUT = Path("output/Code_Quality_Report.pdf")
+OUT.parent.mkdir(parents=True, exist_ok=True)
 
-on:
-  push:
-    branches:
-      - "feat/**"
-      - "feature/**"
-      - "rc/**"
+def env(name, default="Not configured"):
+    return os.getenv(name) or default
 
-  pull_request:
-    branches:
-      - main
+def sonar_get(path, params=None):
+    host = os.getenv("SONAR_HOST_URL", "").rstrip("/")
+    token = os.getenv("SONAR_TOKEN", "")
+    if not host or not token:
+        return {}
+    response = requests.get(
+        f"{host}/api/{path}",
+        params=params,
+        auth=(token, ""),
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
 
-  workflow_dispatch:
+def fetch_sonar_data():
+    project = os.getenv("SONAR_PROJECT_KEY", "")
+    if not project:
+        return {}, [], "UNKNOWN"
+    measures = {}
+    issues = []
+    gate = "UNKNOWN"
+    try:
+        data = sonar_get("measures/component", {
+            "component": project,
+            "metricKeys": ",".join([
+                "bugs", "vulnerabilities", "code_smells", "coverage",
+                "duplicated_lines_density", "ncloc", "reliability_rating",
+                "security_rating", "sqale_rating"
+            ])
+        })
+        measures = {
+            item["metric"]: item.get("value", "N/A")
+            for item in data.get("component", {}).get("measures", [])
+        }
+    except Exception as exc:
+        measures["API note"] = f"Could not retrieve measures: {exc}"
 
-permissions:
-  contents: read
-  pull-requests: read
+    try:
+        issue_data = sonar_get("issues/search", {
+            "componentKeys": project, "ps": 20, "resolved": "false"
+        })
+        issues = issue_data.get("issues", [])
+    except Exception as exc:
+        measures["Issues API note"] = f"Could not retrieve issues: {exc}"
 
-concurrency:
-  group: code-quality-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    try:
+        gate_data = sonar_get("qualitygates/project_status", {"projectKey": project})
+        gate = gate_data.get("projectStatus", {}).get("status", "UNKNOWN")
+    except Exception as exc:
+        measures["Quality Gate API note"] = f"Could not retrieve gate: {exc}"
+    return measures, issues, gate
 
-jobs:
-  code-quality:
-    name: Build, SonarQube, PDF and Email
+def main():
+    measures, issues, gate = fetch_sonar_data()
+    build_exit = env("MAVEN_EXIT_CODE", "1")
+    build_status = "PASSED" if build_exit == "0" else "FAILED"
+    overall = "PASSED" if build_status == "PASSED" and gate == "OK" else "FAILED / REVIEW REQUIRED"
 
-    runs-on: [self-hosted, Windows, X64]
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="Small", parent=styles["BodyText"], fontSize=8, leading=11))
+    story = [
+        Paragraph("Code Quality Report", styles["Title"]),
+        Paragraph(f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}", styles["Small"]),
+        Spacer(1, 7*mm),
+    ]
 
-    # Fix PowerShell execution policy for GitHub Actions scripts
-    defaults:
-      run:
-        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+    metadata = [
+        ["Repository", env("GITHUB_REPOSITORY")],
+        ["Branch / ref", env("GITHUB_REF_NAME")],
+        ["Commit", env("GITHUB_SHA")],
+        ["Triggered by", env("GITHUB_ACTOR")],
+        ["Workflow run", env("GITHUB_RUN_ID")],
+        ["Build + test + analysis command", build_status],
+        ["SonarQube Quality Gate", gate],
+        ["Overall result", overall],
+    ]
+    table = Table(metadata, colWidths=[52*mm, 120*mm])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (0,-1), colors.HexColor("#EAF0F6")),
+        ("GRID", (0,0), (-1,-1), 0.4, colors.HexColor("#B8C4D1")),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ("PADDING", (0,0), (-1,-1), 7),
+        ("FONTNAME", (0,0), (0,-1), "Helvetica-Bold"),
+    ]))
+    story += [Paragraph("Execution summary", styles["Heading2"]), table, Spacer(1, 6*mm)]
 
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    story.append(Paragraph("SonarQube metrics", styles["Heading2"]))
+    metric_rows = [["Metric", "Value"]]
+    labels = {
+        "bugs":"Bugs", "vulnerabilities":"Vulnerabilities", "code_smells":"Code smells",
+        "coverage":"Coverage (%)", "duplicated_lines_density":"Duplicated lines (%)",
+        "ncloc":"Lines of code", "reliability_rating":"Reliability rating",
+        "security_rating":"Security rating", "sqale_rating":"Maintainability rating"
+    }
+    for key, label in labels.items():
+        metric_rows.append([label, str(measures.get(key, "N/A"))])
+    for key in ("API note", "Issues API note", "Quality Gate API note"):
+        if key in measures:
+            metric_rows.append([key, str(measures[key])[:250]])
+    mt = Table(metric_rows, colWidths=[75*mm, 97*mm], repeatRows=1)
+    mt.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#23395B")),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        ("GRID", (0,0), (-1,-1), 0.4, colors.HexColor("#B8C4D1")),
+        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F5F7FA")]),
+        ("PADDING", (0,0), (-1,-1), 6),
+    ]))
+    story += [mt, Spacer(1, 6*mm), Paragraph("Open issues (up to 20)", styles["Heading2"])]
 
-    steps:
+    if issues:
+        rows = [["Type", "Severity", "Component", "Message"]]
+        for issue in issues:
+            rows.append([
+                str(issue.get("type", "")),
+                str(issue.get("severity", "")),
+                str(issue.get("component", "").split(":")[-1])[:55],
+                str(issue.get("message", ""))[:180],
+            ])
+        it = Table(rows, colWidths=[25*mm, 25*mm, 52*mm, 70*mm], repeatRows=1)
+        it.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#23395B")),
+            ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+            ("GRID", (0,0), (-1,-1), 0.3, colors.grey),
+            ("FONTSIZE", (0,0), (-1,-1), 7),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+            ("PADDING", (0,0), (-1,-1), 4),
+        ]))
+        story.append(it)
+    else:
+        story.append(Paragraph("No open issues returned, or issue details were unavailable.", styles["BodyText"]))
 
-      # 1. Checkout
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+    story += [
+        Spacer(1, 7*mm),
+        Paragraph("Report notes", styles["Heading2"]),
+        Paragraph(
+            "This report is generated from the current GitHub Actions run and SonarQube Web API. "
+            "SonarQube metrics can be unavailable if analysis did not complete, the token lacks "
+            "permissions, or the project key/URL is incorrect. Review the workflow logs and "
+            "SonarQube project dashboard before making release decisions.",
+            styles["Small"]
+        ),
+        Spacer(1, 3*mm),
+        Paragraph(f"SonarQube project: {env('SONAR_PROJECT_KEY')}", styles["Small"]),
+        Paragraph(f"Dashboard: {env('SONAR_HOST_URL')}/dashboard?id={env('SONAR_PROJECT_KEY')}", styles["Small"]),
+    ]
+    SimpleDocTemplate(str(OUT), pagesize=A4, rightMargin=16*mm, leftMargin=16*mm,
+                      topMargin=15*mm, bottomMargin=15*mm).build(story)
+    print(f"Created {OUT}")
 
-      # 2. Setup Java 17 and Maven cache
-      - name: Set up Java 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
-
-      # 3. Configure Maven PATH
-      - name: Configure Maven PATH
-        run: |
-          $mavenBin = "C:\Maven\apache-maven-3.10.2\bin"
-
-          if (!(Test-Path "$mavenBin\mvn.cmd")) {
-              throw "Maven not found at $mavenBin"
-          }
-
-          $mavenBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-          Write-Host "Maven PATH configured successfully."
-
-      # 4. Setup Python
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      # 5. Verify environment
-      - name: Verify runner environment
-        run: |
-          Write-Host "Runner OS: $env:RUNNER_OS"
-
-          if ($env:RUNNER_OS -ne "Windows") {
-              throw "This workflow requires a Windows runner."
-          }
-
-          Write-Host "Java version:"
-          java -version
-
-          Write-Host "Maven version:"
-          mvn -version
-
-          Write-Host "Python version:"
-          python --version
-
-          Write-Host "Maven cache location:"
-          Write-Host "$env:USERPROFILE\.m2\repository"
-
-          if (Test-Path "$env:USERPROFILE\.m2\repository") {
-              Write-Host "Maven cache directory exists."
-          }
-          else {
-              Write-Host "Maven cache directory not created yet. Maven will create it when dependencies are downloaded."
-          }
-
-      # 6. Install Python dependencies
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install reportlab requests
-
-      # 7. Maven build and SonarQube analysis
-      - name: Build, test and run SonarQube analysis
-        id: analysis
-
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
-          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
-
-        run: |
-          $result = 1
-
-          try {
-              if ([string]::IsNullOrWhiteSpace($env:SONAR_TOKEN)) {
-                  throw "SONAR_TOKEN is missing."
-              }
-
-              if ([string]::IsNullOrWhiteSpace($env:SONAR_HOST_URL)) {
-                  throw "SONAR_HOST_URL is missing."
-              }
-
-              if ([string]::IsNullOrWhiteSpace($env:SONAR_PROJECT_KEY)) {
-                  throw "SONAR_PROJECT_KEY is missing."
-              }
-
-              Write-Host "Starting Maven build and SonarQube analysis..."
-
-              & mvn.cmd -B -ntp clean verify `
-                org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar `
-                "-Dsonar.host.url=$env:SONAR_HOST_URL" `
-                "-Dsonar.token=$env:SONAR_TOKEN" `
-                "-Dsonar.projectKey=$env:SONAR_PROJECT_KEY" `
-                "-Dsonar.qualitygate.wait=true"
-
-              $result = $LASTEXITCODE
-          }
-          catch {
-              Write-Host "Analysis error: $_"
-              $result = 1
-          }
-
-          Write-Host "Maven exit code: $result"
-
-          "exit_code=$result" | Out-File `
-            -FilePath $env:GITHUB_OUTPUT `
-            -Encoding utf8 -Append
-
-          # Allow report generation even when analysis fails.
-          exit 0
-
-      # 8. Generate PDF
-      - name: Generate PDF report
-        if: always()
-
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
-          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
-
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-
-        run: |
-          New-Item -ItemType Directory -Force -Path output | Out-Null
-
-          python scripts/generate_report.py
-
-          if (!(Test-Path "output/Code_Quality_Report.pdf")) {
-              throw "PDF report was not generated."
-          }
-
-          Write-Host "PDF report generated successfully."
-
-      # 9. Upload PDF artifact
-      - name: Upload PDF artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Code-Quality-Report-${{ github.run_number }}
-          path: output/Code_Quality_Report.pdf
-          if-no-files-found: warn
-          retention-days: 30
-
-      # 10. Email PDF report
-      - name: Email PDF report
-        if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
-
-        env:
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          MANAGER_EMAIL: ${{ secrets.MANAGER_EMAIL }}
-          DEV_EMAIL_MAP: ${{ secrets.DEV_EMAIL_MAP }}
-
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-
-        run: |
-          python scripts/email_report.py
-
-      # 11. Final pipeline status
-      - name: Set final pipeline result
-        if: always()
-
-        env:
-          MAVEN_EXIT_CODE: ${{ steps.analysis.outputs.exit_code }}
-
-        run: |
-          if ($env:MAVEN_EXIT_CODE -ne "0") {
-              Write-Host "Build, tests, SonarQube or Quality Gate failed."
-              Write-Host "Maven exit code: $env:MAVEN_EXIT_CODE"
-              exit 1
-          }
-
-          Write-Host "Build, tests, SonarQube and Quality Gate passed."
+if __name__ == "__main__":
+    main()
