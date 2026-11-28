@@ -1,0 +1,115 @@
+name: Automated Code Quality Report
+
+on:
+  push:
+    branches:
+      - "feat/**"
+      - "feature/**"
+      - "rc/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: code-quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-quality:
+    name: Build, SonarQube, PDF and email
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PDF/email dependencies
+        run: python -m pip install --upgrade pip reportlab requests
+
+      - name: Build, test and run SonarQube analysis
+        id: analysis
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+        shell: bash
+        run: |
+          set +e
+          mvn -B -ntp clean verify \
+            org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
+            -Dsonar.qualitygate.wait=true
+          result=$?
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          echo "MAVEN_EXIT_CODE=$result" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Generate PDF report
+        if: always()
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: python scripts/generate_report.py
+
+      - name: Upload PDF as workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-quality-report-${{ github.run_number }}
+          path: output/Code_Quality_Report.pdf
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Email PDF report to developer and manager
+        if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          MANAGER_EMAIL: ${{ secrets.MANAGER_EMAIL }}
+          DEV_EMAIL_MAP: ${{ secrets.DEV_EMAIL_MAP }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: python scripts/email_report.py
+
+      - name: Set final pipeline result
+        if: always()
+        shell: bash
+        run: |
+          if [ "${MAVEN_EXIT_CODE:-1}" != "0" ]; then
+            echo "Build, tests, Sonar analysis or Quality Gate failed."
+            exit 1
+          fi
+          echo "Build, tests, Sonar analysis and Quality Gate passed."
