@@ -24,97 +24,135 @@ concurrency:
 
 jobs:
   code-quality:
-    name: Build, SonarQube, PDF and email
+    name: Build, SonarQube, PDF and Email
 
-    # Use your Windows self-hosted runner
     runs-on: [self-hosted, Windows, X64]
 
-    # Do not execute untrusted fork PR code on your Windows machine
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
 
-      # STEP 1: Checkout repository
+      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # STEP 2: Configure Java 17
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      # 2. Setup Java
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
           cache: maven
 
-      # STEP 3: Configure Python 3.12
-      - name: Set up Python
+      # 3. Configure Maven
+      - name: Configure Maven PATH
+        shell: powershell
+        run: |
+          $mavenBin = "C:\Maven\apache-maven-3.10.2\bin"
+
+          if (!(Test-Path "$mavenBin\mvn.cmd")) {
+              throw "Maven not found at $mavenBin"
+          }
+
+          $mavenBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # 4. Setup Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # STEP 4: Install PDF and email dependencies
-      - name: Install PDF/email dependencies
-        shell: pwsh
+      # 5. Verify environment
+      - name: Verify runner environment
+        shell: powershell
+        run: |
+          Write-Host "Runner OS: $env:RUNNER_OS"
+
+          if ($env:RUNNER_OS -ne "Windows") {
+              throw "This workflow requires a Windows runner."
+          }
+
+          Write-Host "Java:"
+          java -version
+
+          Write-Host "Maven:"
+          mvn -version
+
+          Write-Host "Python:"
+          python --version
+
+      # 6. Install dependencies
+      - name: Install Python dependencies
+        shell: powershell
         run: |
           python -m pip install --upgrade pip
           python -m pip install reportlab requests
 
-      # STEP 5: Maven build, tests and SonarQube analysis
+      # 7. Maven and SonarQube
       - name: Build, test and run SonarQube analysis
         id: analysis
-        shell: pwsh
+        shell: powershell
+
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
 
         run: |
-          Write-Host "Checking SonarQube configuration..."
-
           $result = 1
 
-          if ([string]::IsNullOrWhiteSpace($env:SONAR_TOKEN)) {
-            Write-Host "ERROR: SONAR_TOKEN is missing."
-          }
-          elseif ([string]::IsNullOrWhiteSpace($env:SONAR_HOST_URL)) {
-            Write-Host "ERROR: SONAR_HOST_URL is missing."
-          }
-          elseif ([string]::IsNullOrWhiteSpace($env:SONAR_PROJECT_KEY)) {
-            Write-Host "ERROR: SONAR_PROJECT_KEY is missing."
-          }
-          else {
-            Write-Host "SonarQube URL: $env:SONAR_HOST_URL"
-            Write-Host "Starting Maven build..."
+          try {
+              if ([string]::IsNullOrWhiteSpace($env:SONAR_TOKEN)) {
+                  throw "SONAR_TOKEN is missing."
+              }
 
-            & mvn -B -ntp -e clean verify `
-              org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar `
-              "-Dsonar.host.url=$env:SONAR_HOST_URL" `
-              "-Dsonar.token=$env:SONAR_TOKEN" `
-              "-Dsonar.projectKey=$env:SONAR_PROJECT_KEY" `
-              "-Dsonar.qualitygate.wait=true"
+              if ([string]::IsNullOrWhiteSpace($env:SONAR_HOST_URL)) {
+                  throw "SONAR_HOST_URL is missing."
+              }
 
-            $result = $LASTEXITCODE
+              if ([string]::IsNullOrWhiteSpace($env:SONAR_PROJECT_KEY)) {
+                  throw "SONAR_PROJECT_KEY is missing."
+              }
+
+              Write-Host "Starting Maven build and SonarQube analysis..."
+
+              & mvn.cmd -B -ntp clean verify `
+                org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar `
+                "-Dsonar.host.url=$env:SONAR_HOST_URL" `
+                "-Dsonar.token=$env:SONAR_TOKEN" `
+                "-Dsonar.projectKey=$env:SONAR_PROJECT_KEY" `
+                "-Dsonar.qualitygate.wait=true"
+
+              $result = $LASTEXITCODE
+          }
+          catch {
+              Write-Host "Analysis error: $_"
+              $result = 1
           }
 
           Write-Host "Maven exit code: $result"
 
-          "exit_code=$result" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "exit_code=$result" | Out-File `
+            -FilePath $env:GITHUB_OUTPUT `
+            -Encoding utf8 -Append
 
-          # Continue to generate the PDF even if Maven fails
+          # Allow report generation even when analysis fails.
           exit 0
 
-      # STEP 6: Generate PDF report
+      # 8. Generate PDF
       - name: Generate PDF report
         if: always()
-        shell: pwsh
+        shell: powershell
+
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
@@ -123,30 +161,41 @@ jobs:
           GITHUB_SERVER_URL: ${{ github.server_url }}
 
         run: |
+          New-Item -ItemType Directory -Force -Path output | Out-Null
+
           python scripts/generate_report.py
 
-      # STEP 7: Upload PDF artifact
-      - name: Upload PDF as workflow artifact
+          if (!(Test-Path "output/Code_Quality_Report.pdf")) {
+              throw "PDF report was not generated."
+          }
+
+          Write-Host "PDF report generated successfully."
+
+      # 9. Upload PDF
+      - name: Upload PDF artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: code-quality-report-${{ github.run_number }}
+          name: Code-Quality-Report-${{ github.run_number }}
           path: output/Code_Quality_Report.pdf
           if-no-files-found: warn
           retention-days: 30
 
-      # STEP 8: Email PDF report
-      - name: Email PDF report to developer and manager
+      # 10. Email report
+      - name: Email PDF report
         if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
-        shell: pwsh
+        shell: powershell
+
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           MANAGER_EMAIL: ${{ secrets.MANAGER_EMAIL }}
           DEV_EMAIL_MAP: ${{ secrets.DEV_EMAIL_MAP }}
+
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
@@ -156,18 +205,19 @@ jobs:
         run: |
           python scripts/email_report.py
 
-      # STEP 9: Final pipeline status
+      # 11. Final status
       - name: Set final pipeline result
         if: always()
-        shell: pwsh
+        shell: powershell
+
         env:
           MAVEN_EXIT_CODE: ${{ steps.analysis.outputs.exit_code }}
 
         run: |
           if ($env:MAVEN_EXIT_CODE -ne "0") {
-            Write-Host "Build, tests, Sonar analysis or Quality Gate failed."
-            Write-Host "Maven exit code: $env:MAVEN_EXIT_CODE"
-            exit 1
+              Write-Host "Build, tests, SonarQube or Quality Gate failed."
+              Write-Host "Maven exit code: $env:MAVEN_EXIT_CODE"
+              exit 1
           }
 
-          Write-Host "Build, tests, Sonar analysis and Quality Gate passed."
+          Write-Host "Build, tests, SonarQube and Quality Gate passed."
