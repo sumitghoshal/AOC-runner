@@ -66,11 +66,11 @@ jobs:
 
           Write-Host "Maven PATH configured successfully."
 
-      # 4. Setup Python 3.13
-      - name: Set up Python 3.13
+      # 4. Setup Python 3.12
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       # 5. Verify environment
       - name: Verify runner environment
@@ -90,13 +90,15 @@ jobs:
           Write-Host "Python:"
           python --version
 
-          if ((python -c "import sys; print(sys.version_info.minor)") -ne "13") {
-              throw "Python 3.13 is required."
+          if ((python -c "import sys; print(sys.version_info.minor)") -ne "12") {
+              throw "Python 3.12 is required."
           }
 
       # 6. Install Python dependencies
       - name: Install Python dependencies
+        shell: powershell
         run: |
+          python -m ensurepip --upgrade
           python -m pip install --upgrade pip
           python -m pip install reportlab requests
 
