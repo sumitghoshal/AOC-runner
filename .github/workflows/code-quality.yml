@@ -22,6 +22,11 @@ concurrency:
   group: code-quality-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Fix PowerShell execution policy
+defaults:
+  run:
+    shell: powershell -ExecutionPolicy Bypass -File {0}
+
 jobs:
   code-quality:
     name: Build, SonarQube, PDF and Email
@@ -48,9 +53,8 @@ jobs:
           java-version: "17"
           cache: maven
 
-      # 3. Configure Maven
+      # 3. Configure Maven PATH
       - name: Configure Maven PATH
-        shell: powershell
         run: |
           $mavenBin = "C:\Maven\apache-maven-3.10.2\bin"
 
@@ -60,15 +64,16 @@ jobs:
 
           $mavenBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      # 4. Setup Python
-      - name: Set up Python 3.12
+          Write-Host "Maven PATH configured successfully."
+
+      # 4. Setup Python 3.14
+      - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       # 5. Verify environment
       - name: Verify runner environment
-        shell: powershell
         run: |
           Write-Host "Runner OS: $env:RUNNER_OS"
 
@@ -85,9 +90,12 @@ jobs:
           Write-Host "Python:"
           python --version
 
-      # 6. Install dependencies
+          if ((python -c "import sys; print(sys.version_info.minor)") -ne "14") {
+              throw "Python 3.14 is required."
+          }
+
+      # 6. Install Python dependencies
       - name: Install Python dependencies
-        shell: powershell
         run: |
           python -m pip install --upgrade pip
           python -m pip install reportlab requests
@@ -95,7 +103,6 @@ jobs:
       # 7. Maven and SonarQube
       - name: Build, test and run SonarQube analysis
         id: analysis
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -140,13 +147,13 @@ jobs:
             -FilePath $env:GITHUB_OUTPUT `
             -Encoding utf8 -Append
 
-          # Allow report generation even when analysis fails.
+          # Allow PDF generation even if analysis fails.
           exit 0
 
       # 8. Generate PDF
       - name: Generate PDF report
+        id: pdf
         if: always()
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -171,20 +178,20 @@ jobs:
 
           Write-Host "PDF report generated successfully."
 
-      # 9. Upload PDF
+      # 9. Upload PDF artifact
       - name: Upload PDF artifact
-        if: always()
+        if: always() && steps.pdf.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: Code-Quality-Report-${{ github.run_number }}
           path: output/Code_Quality_Report.pdf
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
 
-      # 10. Email report
+      # 10. Email PDF report
       - name: Email PDF report
-        if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
-        shell: powershell
+        id: email
+        if: always() && steps.pdf.outcome == 'success'
 
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -205,19 +212,36 @@ jobs:
         run: |
           python scripts/email_report.py
 
-      # 11. Final status
+      # 11. Final pipeline status
       - name: Set final pipeline result
         if: always()
-        shell: powershell
 
         env:
           MAVEN_EXIT_CODE: ${{ steps.analysis.outputs.exit_code }}
+          PDF_STATUS: ${{ steps.pdf.outcome }}
+          EMAIL_STATUS: ${{ steps.email.outcome }}
 
         run: |
+          $failed = $false
+
           if ($env:MAVEN_EXIT_CODE -ne "0") {
               Write-Host "Build, tests, SonarQube or Quality Gate failed."
-              Write-Host "Maven exit code: $env:MAVEN_EXIT_CODE"
+              $failed = $true
+          }
+
+          if ($env:PDF_STATUS -ne "success") {
+              Write-Host "PDF generation failed."
+              $failed = $true
+          }
+
+          if ($env:EMAIL_STATUS -ne "success") {
+              Write-Host "Email delivery failed."
+              $failed = $true
+          }
+
+          if ($failed) {
+              Write-Host "Pipeline completed with failures."
               exit 1
           }
 
-          Write-Host "Build, tests, SonarQube and Quality Gate passed."
+          Write-Host "All pipeline stages completed successfully."
