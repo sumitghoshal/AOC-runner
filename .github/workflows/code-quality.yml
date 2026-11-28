@@ -22,6 +22,11 @@ concurrency:
   group: code-quality-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# FIX: Bypass PowerShell execution policy for GitHub Actions scripts.
+defaults:
+  run:
+    shell: powershell -ExecutionPolicy Bypass -command ". '{0}'"
+
 jobs:
   code-quality:
     name: Build, SonarQube, PDF and Email
@@ -48,9 +53,8 @@ jobs:
           java-version: "17"
           cache: maven
 
-      # 3. Configure Maven
+      # 3. Configure Maven PATH
       - name: Configure Maven PATH
-        shell: powershell
         run: |
           $mavenBin = "C:\Maven\apache-maven-3.10.2\bin"
 
@@ -60,6 +64,8 @@ jobs:
 
           $mavenBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+          Write-Host "Maven PATH configured successfully."
+
       # 4. Setup Python
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -68,7 +74,6 @@ jobs:
 
       # 5. Verify environment
       - name: Verify runner environment
-        shell: powershell
         run: |
           Write-Host "Runner OS: $env:RUNNER_OS"
 
@@ -87,7 +92,6 @@ jobs:
 
       # 6. Install dependencies
       - name: Install Python dependencies
-        shell: powershell
         run: |
           python -m pip install --upgrade pip
           python -m pip install reportlab requests
@@ -95,7 +99,6 @@ jobs:
       # 7. Maven and SonarQube
       - name: Build, test and run SonarQube analysis
         id: analysis
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -146,7 +149,6 @@ jobs:
       # 8. Generate PDF
       - name: Generate PDF report
         if: always()
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -171,7 +173,7 @@ jobs:
 
           Write-Host "PDF report generated successfully."
 
-      # 9. Upload PDF
+      # 9. Upload PDF artifact
       - name: Upload PDF artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -184,7 +186,6 @@ jobs:
       # 10. Email report
       - name: Email PDF report
         if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
-        shell: powershell
 
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -208,7 +209,6 @@ jobs:
       # 11. Final status
       - name: Set final pipeline result
         if: always()
-        shell: powershell
 
         env:
           MAVEN_EXIT_CODE: ${{ steps.analysis.outputs.exit_code }}
