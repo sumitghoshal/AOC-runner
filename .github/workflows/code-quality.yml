@@ -28,6 +28,11 @@ jobs:
 
     runs-on: [self-hosted, Windows, X64]
 
+    # Fix PowerShell execution policy for GitHub Actions scripts
+    defaults:
+      run:
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -40,7 +45,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # 2. Setup Java
+      # 2. Setup Java 17 and Maven cache
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
@@ -48,9 +53,8 @@ jobs:
           java-version: "17"
           cache: maven
 
-      # 3. Configure Maven
+      # 3. Configure Maven PATH
       - name: Configure Maven PATH
-        shell: powershell
         run: |
           $mavenBin = "C:\Maven\apache-maven-3.10.2\bin"
 
@@ -60,6 +64,8 @@ jobs:
 
           $mavenBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+          Write-Host "Maven PATH configured successfully."
+
       # 4. Setup Python
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -68,7 +74,6 @@ jobs:
 
       # 5. Verify environment
       - name: Verify runner environment
-        shell: powershell
         run: |
           Write-Host "Runner OS: $env:RUNNER_OS"
 
@@ -76,26 +81,34 @@ jobs:
               throw "This workflow requires a Windows runner."
           }
 
-          Write-Host "Java:"
+          Write-Host "Java version:"
           java -version
 
-          Write-Host "Maven:"
+          Write-Host "Maven version:"
           mvn -version
 
-          Write-Host "Python:"
+          Write-Host "Python version:"
           python --version
 
-      # 6. Install dependencies
+          Write-Host "Maven cache location:"
+          Write-Host "$env:USERPROFILE\.m2\repository"
+
+          if (Test-Path "$env:USERPROFILE\.m2\repository") {
+              Write-Host "Maven cache directory exists."
+          }
+          else {
+              Write-Host "Maven cache directory not created yet. Maven will create it when dependencies are downloaded."
+          }
+
+      # 6. Install Python dependencies
       - name: Install Python dependencies
-        shell: powershell
         run: |
           python -m pip install --upgrade pip
           python -m pip install reportlab requests
 
-      # 7. Maven and SonarQube
+      # 7. Maven build and SonarQube analysis
       - name: Build, test and run SonarQube analysis
         id: analysis
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -146,7 +159,6 @@ jobs:
       # 8. Generate PDF
       - name: Generate PDF report
         if: always()
-        shell: powershell
 
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -171,7 +183,7 @@ jobs:
 
           Write-Host "PDF report generated successfully."
 
-      # 9. Upload PDF
+      # 9. Upload PDF artifact
       - name: Upload PDF artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -181,10 +193,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      # 10. Email report
+      # 10. Email PDF report
       - name: Email PDF report
         if: always() && hashFiles('output/Code_Quality_Report.pdf') != ''
-        shell: powershell
 
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -205,10 +216,9 @@ jobs:
         run: |
           python scripts/email_report.py
 
-      # 11. Final status
+      # 11. Final pipeline status
       - name: Set final pipeline result
         if: always()
-        shell: powershell
 
         env:
           MAVEN_EXIT_CODE: ${{ steps.analysis.outputs.exit_code }}
