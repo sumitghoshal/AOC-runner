@@ -18,13 +18,25 @@ SONAR_PROJECT_KEY = os.getenv("SONAR_PROJECT_KEY", "")
 
 REPORT_ACTION = os.getenv("BITEGARDEN_REPORT_ACTION", "pdf")
 
+# Optional Bitegarden parameters
+BITEGARDEN_RESOURCE = os.getenv(
+    "BITEGARDEN_RESOURCE", SONAR_PROJECT_KEY
+)
+BITEGARDEN_MODE = os.getenv("BITEGARDEN_MODE", "")
+BITEGARDEN_TASK_ID = os.getenv("BITEGARDEN_TASK_ID", "")
+
+SONAR_BRANCH = os.getenv("SONAR_BRANCH", "")
+SONAR_PULL_REQUEST = os.getenv("SONAR_PULL_REQUEST", "")
+
+TIMEOUT = 180
+
+PROJECT_REPORT_SERVICE = "api/bitegarden/report"
+
 ALLOWED_ACTIONS = {
     "pdf",
     "pdf_issues_breakdown",
     "pdf_full_issues_breakdown",
 }
-
-TIMEOUT = 180
 
 
 # ==================================================
@@ -51,7 +63,7 @@ def validate_configuration():
 
     if REPORT_ACTION not in ALLOWED_ACTIONS:
         raise RuntimeError(
-            f"Invalid report action: {REPORT_ACTION}"
+            f"Invalid Bitegarden report action: {REPORT_ACTION}"
         )
 
 
@@ -125,118 +137,122 @@ def discover_report_action(session):
 
     services = response.json().get("webServices", [])
 
-    candidates = []
+    matching = []
 
     for service in services:
 
-        service_path = str(service.get("path", ""))
+        service_path = str(
+            service.get("path", "")
+        ).strip("/")
 
-        if "bitegarden" not in service_path.lower():
+        # Only select the main project-report service.
+        # Exclude report_rules.
+        if service_path != PROJECT_REPORT_SERVICE:
             continue
 
         for action in service.get("actions", []):
 
-            if action.get("key") != REPORT_ACTION:
-                continue
+            if action.get("key") == REPORT_ACTION:
 
-            candidates.append({
-                "service": service_path,
-                "action": action,
-            })
+                matching.append({
+                    "service": service_path,
+                    "action": action,
+                })
 
-    if not candidates:
-
-        raise RuntimeError(
-            f"Bitegarden action '{REPORT_ACTION}' was not found. "
-            "Check plugin installation and compatibility."
-        )
-
-    print("\nMatching API endpoints:")
-
-    for index, candidate in enumerate(candidates, start=1):
-
-        action = candidate["action"]
-
-        print(f"\nCandidate {index}")
-        print("Service:", candidate["service"])
-        print("Action:", action.get("key"))
-        print("HTTP method:", action.get("post", False) and "POST" or "GET")
-        print(
-            "Parameters:",
-            [
-                p.get("key")
-                for p in action.get("params", [])
-            ]
-        )
-
-    # Select only when there is exactly one candidate.
-    if len(candidates) != 1:
+    if len(matching) != 1:
 
         raise RuntimeError(
-            "Multiple Bitegarden endpoints expose the same action. "
-            "Endpoint selection requires the actual plugin API "
-            "documentation or endpoint configuration. "
-            "No endpoint was selected automatically."
+            "Expected exactly one Bitegarden project-report endpoint. "
+            f"Found: {len(matching)}"
         )
 
-    result = candidates[0]
+    selected = matching[0]
 
-    print("\nSelected service:", result["service"])
-    print("Selected action:", REPORT_ACTION)
+    action = selected["action"]
 
-    return result
+    print("\nSelected Bitegarden endpoint:")
+    print("Service:", selected["service"])
+    print("Action:", action.get("key"))
+
+    print(
+        "HTTP method:",
+        "POST" if action.get("post", False) else "GET"
+    )
+
+    print("\nAvailable parameters:")
+
+    for param in action.get("params", []):
+
+        print({
+            "key": param.get("key"),
+            "required": param.get("required"),
+            "description": param.get("description"),
+            "possibleValues": param.get("possibleValues"),
+        })
+
+    return selected
 
 
 # ==================================================
-# BUILD PARAMETERS
+# BUILD REPORT PARAMETERS
 # ==================================================
 
 def build_report_parameters(action):
 
-    available_params = {
-        param.get("key")
+    available = {
+        param.get("key"): param
         for param in action.get("params", [])
         if param.get("key")
     }
 
-    project_parameter = next(
-        (
-            name for name in (
-                "projectKey",
-                "project",
-                "key",
-            )
-            if name in available_params
-        ),
-        None,
-    )
-
-    if not project_parameter:
-
-        raise RuntimeError(
-            "No recognized project parameter found. "
-            f"Available parameters: {sorted(available_params)}"
-        )
-
-    params = {
-        project_parameter: SONAR_PROJECT_KEY
+    supplied_values = {
+        "resource": BITEGARDEN_RESOURCE,
+        "mode": BITEGARDEN_MODE,
+        "taskId": BITEGARDEN_TASK_ID,
+        "branch": SONAR_BRANCH,
+        "pullRequest": SONAR_PULL_REQUEST,
     }
 
-    branch = os.getenv("SONAR_BRANCH", "")
+    # Resource is the project/resource identifier
+    # exposed by the discovered main report endpoint.
+    if "resource" not in available:
 
-    if branch and "branch" in available_params:
-        params["branch"] = branch
+        raise RuntimeError(
+            "The Bitegarden project-report endpoint "
+            "does not expose the resource parameter."
+        )
 
-    pull_request = os.getenv("SONAR_PULL_REQUEST", "")
+    params = {}
 
-    if pull_request and "pullRequest" in available_params:
-        params["pullRequest"] = pull_request
+    for key, value in supplied_values.items():
+
+        if key in available and value:
+            params[key] = value
+
+    # Validate parameters explicitly marked as required.
+    missing_required = []
+
+    for key, definition in available.items():
+
+        if definition.get("required") is True:
+            if not params.get(key):
+                missing_required.append(key)
+
+    if missing_required:
+
+        raise RuntimeError(
+            "Missing required Bitegarden parameters: "
+            + ", ".join(missing_required)
+            + ". Configure the corresponding BITEGARDEN_* "
+              "environment variables using the installed plugin "
+              "API documentation."
+        )
 
     return params
 
 
 # ==================================================
-# GENERATE PDF
+# GENERATE AND DOWNLOAD PDF
 # ==================================================
 
 def download_report(session, service):
@@ -245,11 +261,10 @@ def download_report(session, service):
 
     params = build_report_parameters(action)
 
-    service_path = service["service"]
+    service_path = service["service"].strip("/")
 
     report_url = (
-        f"{SONAR_HOST_URL}/api/"
-        f"{service_path}/{REPORT_ACTION}"
+        f"{SONAR_HOST_URL}/{service_path}/{REPORT_ACTION}"
     )
 
     method = (
@@ -264,13 +279,18 @@ def download_report(session, service):
     print("Action:", REPORT_ACTION)
     print("Method:", method)
     print("Endpoint:", report_url)
+    print("Parameters:", params)
+
+    headers = {
+        "Accept": "application/pdf"
+    }
 
     if method == "POST":
 
         response = session.post(
             report_url,
             data=params,
-            headers={"Accept": "application/pdf"},
+            headers=headers,
             timeout=TIMEOUT,
         )
 
@@ -279,22 +299,26 @@ def download_report(session, service):
         response = session.get(
             report_url,
             params=params,
-            headers={"Accept": "application/pdf"},
+            headers=headers,
             timeout=TIMEOUT,
         )
 
     if not response.ok:
 
         raise RuntimeError(
-            f"Report request failed: HTTP {response.status_code}. "
+            f"Bitegarden API failed: HTTP "
+            f"{response.status_code}. "
             f"Response: {response.text[:1000]}"
         )
 
+    # Validate actual PDF content.
     if not response.content.startswith(b"%PDF-"):
 
         raise RuntimeError(
-            "Server did not return a valid PDF. "
-            f"Content-Type: {response.headers.get('Content-Type')}"
+            "Bitegarden did not return a PDF file. "
+            f"Content-Type: "
+            f"{response.headers.get('Content-Type')}. "
+            f"Response: {response.text[:500]}"
         )
 
     if len(response.content) < 1000:
@@ -303,11 +327,13 @@ def download_report(session, service):
             "Generated PDF is unexpectedly small."
         )
 
+    # Create output directory.
     OUTPUT_FILE.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
 
+    # Write temporary file before replacing final report.
     temporary_file = OUTPUT_FILE.with_suffix(".tmp")
 
     try:
@@ -347,6 +373,8 @@ def main():
 
         download_report(session, service)
 
+        print("\nPIPELINE PDF GENERATION: SUCCESS")
+
     except requests.exceptions.HTTPError as exc:
 
         status = (
@@ -356,17 +384,24 @@ def main():
         )
 
         print(f"HTTP ERROR: {status}: {exc}")
+
         sys.exit(1)
 
     except requests.exceptions.RequestException as exc:
 
         print("SONARQUBE CONNECTION ERROR:", exc)
+
         sys.exit(1)
 
     except Exception as exc:
 
         print("PDF GENERATION FAILED:", exc)
+
         sys.exit(1)
+
+    finally:
+
+        print("\nBitegarden report generation finished.")
 
 
 if __name__ == "__main__":
