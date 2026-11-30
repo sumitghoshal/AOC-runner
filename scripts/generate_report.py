@@ -12,16 +12,11 @@ import requests
 
 OUTPUT_FILE = Path("output/Code_Quality_Report.pdf")
 
-SONAR_HOST_URL = os.getenv(
-    "SONAR_HOST_URL", ""
-).rstrip("/")
-
+SONAR_HOST_URL = os.getenv("SONAR_HOST_URL", "").rstrip("/")
 SONAR_TOKEN = os.getenv("SONAR_TOKEN", "")
 SONAR_PROJECT_KEY = os.getenv("SONAR_PROJECT_KEY", "")
 
-REPORT_ACTION = os.getenv(
-    "BITEGARDEN_REPORT_ACTION", "pdf"
-)
+REPORT_ACTION = os.getenv("BITEGARDEN_REPORT_ACTION", "pdf")
 
 ALLOWED_ACTIONS = {
     "pdf",
@@ -79,7 +74,7 @@ def create_session():
 
 
 # ==================================================
-# CHECK SONARQUBE CONNECTION
+# CHECK SONARQUBE
 # ==================================================
 
 def check_sonarqube(session):
@@ -98,9 +93,7 @@ def check_sonarqube(session):
     print("SonarQube status:", status.get("status"))
 
     if status.get("status") != "UP":
-        raise RuntimeError(
-            "SonarQube is not UP."
-        )
+        raise RuntimeError("SonarQube is not UP.")
 
     version_response = session.get(
         f"{SONAR_HOST_URL}/api/server/version",
@@ -116,7 +109,7 @@ def check_sonarqube(session):
 
 
 # ==================================================
-# DISCOVER REGISTERED BITEGARDEN SERVICES
+# DISCOVER BITEGARDEN API
 # ==================================================
 
 def discover_report_action(session):
@@ -130,50 +123,66 @@ def discover_report_action(session):
 
     response.raise_for_status()
 
-    services = response.json().get(
-        "webServices", []
-    )
+    services = response.json().get("webServices", [])
 
     candidates = []
 
     for service in services:
 
-        service_key = str(service.get("path", ""))
+        service_path = str(service.get("path", ""))
 
-        if "bitegarden" not in service_key.lower():
+        if "bitegarden" not in service_path.lower():
             continue
 
         for action in service.get("actions", []):
 
-            action_key = action.get("key", "")
+            if action.get("key") != REPORT_ACTION:
+                continue
 
-            if action_key == REPORT_ACTION:
-
-                candidates.append({
-                    "service": service_key,
-                    "action": action,
-                })
+            candidates.append({
+                "service": service_path,
+                "action": action,
+            })
 
     if not candidates:
 
         raise RuntimeError(
-            "Bitegarden report API action was not found. "
-            "The plugin may be missing, incompatible, or "
-            "not registered with SonarQube. "
-            "Check the installed plugin and SonarQube logs."
+            f"Bitegarden action '{REPORT_ACTION}' was not found. "
+            "Check plugin installation and compatibility."
         )
 
+    print("\nMatching API endpoints:")
+
+    for index, candidate in enumerate(candidates, start=1):
+
+        action = candidate["action"]
+
+        print(f"\nCandidate {index}")
+        print("Service:", candidate["service"])
+        print("Action:", action.get("key"))
+        print("HTTP method:", action.get("post", False) and "POST" or "GET")
+        print(
+            "Parameters:",
+            [
+                p.get("key")
+                for p in action.get("params", [])
+            ]
+        )
+
+    # Select only when there is exactly one candidate.
     if len(candidates) != 1:
 
         raise RuntimeError(
-            "Multiple matching Bitegarden API actions found. "
-            "Cannot safely select an endpoint."
+            "Multiple Bitegarden endpoints expose the same action. "
+            "Endpoint selection requires the actual plugin API "
+            "documentation or endpoint configuration. "
+            "No endpoint was selected automatically."
         )
 
     result = candidates[0]
 
-    print("Registered service:", result["service"])
-    print("Registered action:", REPORT_ACTION)
+    print("\nSelected service:", result["service"])
+    print("Selected action:", REPORT_ACTION)
 
     return result
 
@@ -205,8 +214,7 @@ def build_report_parameters(action):
     if not project_parameter:
 
         raise RuntimeError(
-            "The registered report action does not expose "
-            "a recognized project parameter. "
+            "No recognized project parameter found. "
             f"Available parameters: {sorted(available_params)}"
         )
 
@@ -219,9 +227,7 @@ def build_report_parameters(action):
     if branch and "branch" in available_params:
         params["branch"] = branch
 
-    pull_request = os.getenv(
-        "SONAR_PULL_REQUEST", ""
-    )
+    pull_request = os.getenv("SONAR_PULL_REQUEST", "")
 
     if pull_request and "pullRequest" in available_params:
         params["pullRequest"] = pull_request
@@ -246,20 +252,36 @@ def download_report(session, service):
         f"{service_path}/{REPORT_ACTION}"
     )
 
+    method = (
+        "POST" if action.get("post", False) else "GET"
+    )
+
     print("\n========================================")
     print("BITEGARDEN PDF REPORT")
     print("========================================")
 
     print("Project:", SONAR_PROJECT_KEY)
     print("Action:", REPORT_ACTION)
+    print("Method:", method)
     print("Endpoint:", report_url)
 
-    response = session.get(
-        report_url,
-        params=params,
-        headers={"Accept": "application/pdf"},
-        timeout=TIMEOUT,
-    )
+    if method == "POST":
+
+        response = session.post(
+            report_url,
+            data=params,
+            headers={"Accept": "application/pdf"},
+            timeout=TIMEOUT,
+        )
+
+    else:
+
+        response = session.get(
+            report_url,
+            params=params,
+            headers={"Accept": "application/pdf"},
+            timeout=TIMEOUT,
+        )
 
     if not response.ok:
 
@@ -272,8 +294,7 @@ def download_report(session, service):
 
         raise RuntimeError(
             "Server did not return a valid PDF. "
-            f"Content-Type: "
-            f"{response.headers.get('Content-Type')}"
+            f"Content-Type: {response.headers.get('Content-Type')}"
         )
 
     if len(response.content) < 1000:
