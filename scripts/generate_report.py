@@ -6,22 +6,22 @@ from pathlib import Path
 import requests
 
 
-# --------------------------------------------------
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 OUTPUT_FILE = Path("output/Code_Quality_Report.pdf")
 
-SONAR_HOST_URL = os.getenv("SONAR_HOST_URL", "").rstrip("/")
+SONAR_HOST_URL = os.getenv(
+    "SONAR_HOST_URL", ""
+).rstrip("/")
+
 SONAR_TOKEN = os.getenv("SONAR_TOKEN", "")
 SONAR_PROJECT_KEY = os.getenv("SONAR_PROJECT_KEY", "")
 
-# Available actions:
-# pdf
-# pdf_issues_breakdown
-# pdf_full_issues_breakdown
-
-REPORT_ACTION = os.getenv("BITEGARDEN_REPORT_ACTION", "pdf")
+REPORT_ACTION = os.getenv(
+    "BITEGARDEN_REPORT_ACTION", "pdf"
+)
 
 ALLOWED_ACTIONS = {
     "pdf",
@@ -32,149 +32,196 @@ ALLOWED_ACTIONS = {
 TIMEOUT = 180
 
 
-# --------------------------------------------------
+# ==================================================
 # VALIDATION
-# --------------------------------------------------
+# ==================================================
 
 def validate_configuration():
 
+    missing = []
+
     if not SONAR_HOST_URL:
-        raise RuntimeError("SONAR_HOST_URL is missing.")
+        missing.append("SONAR_HOST_URL")
 
     if not SONAR_TOKEN:
-        raise RuntimeError("SONAR_TOKEN is missing.")
+        missing.append("SONAR_TOKEN")
 
     if not SONAR_PROJECT_KEY:
-        raise RuntimeError("SONAR_PROJECT_KEY is missing.")
+        missing.append("SONAR_PROJECT_KEY")
+
+    if missing:
+        raise RuntimeError(
+            "Missing configuration: " + ", ".join(missing)
+        )
 
     if REPORT_ACTION not in ALLOWED_ACTIONS:
         raise RuntimeError(
-            f"Invalid BITEGARDEN_REPORT_ACTION: {REPORT_ACTION}. "
-            f"Allowed values: {', '.join(sorted(ALLOWED_ACTIONS))}"
+            f"Invalid report action: {REPORT_ACTION}"
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # SONARQUBE SESSION
-# --------------------------------------------------
+# ==================================================
 
 def create_session():
 
     session = requests.Session()
 
-    # SonarQube token authentication
     session.auth = (SONAR_TOKEN, "")
 
     session.headers.update({
-        "Accept": "application/json, application/pdf",
+        "Accept": "application/json",
         "User-Agent": "GitHub-Actions-Bitegarden-Report",
     })
 
     return session
 
 
-# --------------------------------------------------
-# DISCOVER BITeGARDEN API PARAMETERS
-# --------------------------------------------------
+# ==================================================
+# CHECK SONARQUBE CONNECTION
+# ==================================================
 
-def discover_report_parameters(session):
+def check_sonarqube(session):
 
-    metadata_url = (
-        f"{SONAR_HOST_URL}/api/webservices/show"
-    )
-
-    params = {
-        "controller": "api/bitegarden/report",
-        "action": REPORT_ACTION,
-    }
-
-    print("Checking bitegarden report API metadata...")
+    print("\nChecking SonarQube connection...")
 
     response = session.get(
-        metadata_url,
-        params=params,
+        f"{SONAR_HOST_URL}/api/system/status",
         timeout=30,
     )
 
     response.raise_for_status()
 
-    metadata = response.json()
+    status = response.json()
 
-    web_service = metadata.get("webService", {})
+    print("SonarQube status:", status.get("status"))
 
-    actions = web_service.get("actions", [])
-
-    action = next(
-        (
-            item for item in actions
-            if item.get("key") == REPORT_ACTION
-        ),
-        None,
-    )
-
-    if not action:
+    if status.get("status") != "UP":
         raise RuntimeError(
-            f"bitegarden action '{REPORT_ACTION}' "
-            "was not found in SonarQube API metadata."
+            "SonarQube is not UP."
         )
 
-    available_params = {
-        item.get("key")
-        for item in action.get("params", [])
-        if item.get("key")
-    }
-
-    print(
-        "Available bitegarden parameters:",
-        ", ".join(sorted(available_params)),
+    version_response = session.get(
+        f"{SONAR_HOST_URL}/api/server/version",
+        timeout=30,
     )
 
-    return available_params
+    version_response.raise_for_status()
+
+    print(
+        "SonarQube version:",
+        version_response.text.strip()
+    )
 
 
-# --------------------------------------------------
-# BUILD REPORT PARAMETERS
-# --------------------------------------------------
+# ==================================================
+# DISCOVER REGISTERED BITEGARDEN SERVICES
+# ==================================================
 
-def build_report_parameters(available_params):
+def discover_report_action(session):
 
-    # Support different parameter names exposed by
-    # different bitegarden plugin releases.
+    print("\nDiscovering Bitegarden reporting API...")
 
-    project_candidates = [
-        "projectKey",
-        "project",
-        "key",
-    ]
+    response = session.get(
+        f"{SONAR_HOST_URL}/api/webservices/list",
+        timeout=30,
+    )
+
+    response.raise_for_status()
+
+    services = response.json().get(
+        "webServices", []
+    )
+
+    candidates = []
+
+    for service in services:
+
+        service_key = str(service.get("path", ""))
+
+        if "bitegarden" not in service_key.lower():
+            continue
+
+        for action in service.get("actions", []):
+
+            action_key = action.get("key", "")
+
+            if action_key == REPORT_ACTION:
+
+                candidates.append({
+                    "service": service_key,
+                    "action": action,
+                })
+
+    if not candidates:
+
+        raise RuntimeError(
+            "Bitegarden report API action was not found. "
+            "The plugin may be missing, incompatible, or "
+            "not registered with SonarQube. "
+            "Check the installed plugin and SonarQube logs."
+        )
+
+    if len(candidates) != 1:
+
+        raise RuntimeError(
+            "Multiple matching Bitegarden API actions found. "
+            "Cannot safely select an endpoint."
+        )
+
+    result = candidates[0]
+
+    print("Registered service:", result["service"])
+    print("Registered action:", REPORT_ACTION)
+
+    return result
+
+
+# ==================================================
+# BUILD PARAMETERS
+# ==================================================
+
+def build_report_parameters(action):
+
+    available_params = {
+        param.get("key")
+        for param in action.get("params", [])
+        if param.get("key")
+    }
 
     project_parameter = next(
         (
-            name for name in project_candidates
+            name for name in (
+                "projectKey",
+                "project",
+                "key",
+            )
             if name in available_params
         ),
         None,
     )
 
     if not project_parameter:
+
         raise RuntimeError(
-            "Could not identify the project parameter "
-            "for the bitegarden report endpoint. "
-            "Check the API metadata returned by "
-            "/api/webservices/show."
+            "The registered report action does not expose "
+            "a recognized project parameter. "
+            f"Available parameters: {sorted(available_params)}"
         )
 
     params = {
         project_parameter: SONAR_PROJECT_KEY
     }
 
-    # Include branch only when the plugin exposes it.
     branch = os.getenv("SONAR_BRANCH", "")
 
     if branch and "branch" in available_params:
         params["branch"] = branch
 
-    # Include pull request only when supported.
-    pull_request = os.getenv("SONAR_PULL_REQUEST", "")
+    pull_request = os.getenv(
+        "SONAR_PULL_REQUEST", ""
+    )
 
     if pull_request and "pullRequest" in available_params:
         params["pullRequest"] = pull_request
@@ -182,50 +229,57 @@ def build_report_parameters(available_params):
     return params
 
 
-# --------------------------------------------------
-# DOWNLOAD BITeGARDEN PDF
-# --------------------------------------------------
+# ==================================================
+# GENERATE PDF
+# ==================================================
 
-def download_report(session, report_params):
+def download_report(session, service):
+
+    action = service["action"]
+
+    params = build_report_parameters(action)
+
+    service_path = service["service"]
 
     report_url = (
-        f"{SONAR_HOST_URL}/api/bitegarden/report/"
-        f"{REPORT_ACTION}"
+        f"{SONAR_HOST_URL}/api/"
+        f"{service_path}/{REPORT_ACTION}"
     )
 
-    print("----------------------------------------")
-    print("BITEGARDEN PDF REPORT GENERATION")
-    print("----------------------------------------")
+    print("\n========================================")
+    print("BITEGARDEN PDF REPORT")
+    print("========================================")
 
-    print(f"SonarQube URL: {SONAR_HOST_URL}")
-    print(f"Project key: {SONAR_PROJECT_KEY}")
-    print(f"Report type: {REPORT_ACTION}")
+    print("Project:", SONAR_PROJECT_KEY)
+    print("Action:", REPORT_ACTION)
+    print("Endpoint:", report_url)
 
     response = session.get(
         report_url,
-        params=report_params,
+        params=params,
         headers={"Accept": "application/pdf"},
         timeout=TIMEOUT,
     )
 
     if not response.ok:
+
         raise RuntimeError(
-            f"bitegarden report request failed. "
-            f"HTTP status: {response.status_code}. "
+            f"Report request failed: HTTP {response.status_code}. "
             f"Response: {response.text[:1000]}"
         )
 
-    # Validate that the server actually returned a PDF.
     if not response.content.startswith(b"%PDF-"):
-        content_type = response.headers.get(
-            "Content-Type",
-            "Unknown",
-        )
 
         raise RuntimeError(
-            "The bitegarden endpoint did not return a valid PDF. "
-            f"Content-Type: {content_type}. "
-            f"Response: {response.text[:1000]}"
+            "Server did not return a valid PDF. "
+            f"Content-Type: "
+            f"{response.headers.get('Content-Type')}"
+        )
+
+    if len(response.content) < 1000:
+
+        raise RuntimeError(
+            "Generated PDF is unexpectedly small."
         )
 
     OUTPUT_FILE.parent.mkdir(
@@ -236,51 +290,61 @@ def download_report(session, report_params):
     temporary_file = OUTPUT_FILE.with_suffix(".tmp")
 
     try:
+
         temporary_file.write_bytes(response.content)
+
         temporary_file.replace(OUTPUT_FILE)
 
     finally:
+
         if temporary_file.exists():
             temporary_file.unlink()
 
-    print("----------------------------------------")
-    print("PDF REPORT GENERATED SUCCESSFULLY")
-    print("----------------------------------------")
+    print("\n========================================")
+    print("PDF GENERATED SUCCESSFULLY")
+    print("========================================")
 
-    print(f"Output: {OUTPUT_FILE}")
-    print(f"File size: {OUTPUT_FILE.stat().st_size} bytes")
+    print("File:", OUTPUT_FILE)
+    print("Size:", OUTPUT_FILE.stat().st_size, "bytes")
 
 
-# --------------------------------------------------
+# ==================================================
 # MAIN
-# --------------------------------------------------
+# ==================================================
 
 def main():
 
     try:
+
         validate_configuration()
 
         session = create_session()
 
-        available_params = discover_report_parameters(
-            session
+        check_sonarqube(session)
+
+        service = discover_report_action(session)
+
+        download_report(session, service)
+
+    except requests.exceptions.HTTPError as exc:
+
+        status = (
+            exc.response.status_code
+            if exc.response is not None
+            else "Unknown"
         )
 
-        report_params = build_report_parameters(
-            available_params
-        )
-
-        download_report(
-            session,
-            report_params,
-        )
+        print(f"HTTP ERROR: {status}: {exc}")
+        sys.exit(1)
 
     except requests.exceptions.RequestException as exc:
-        print(f"SonarQube connection error: {exc}")
+
+        print("SONARQUBE CONNECTION ERROR:", exc)
         sys.exit(1)
 
     except Exception as exc:
-        print(f"PDF generation failed: {exc}")
+
+        print("PDF GENERATION FAILED:", exc)
         sys.exit(1)
 
 
