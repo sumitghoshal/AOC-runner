@@ -1,408 +1,254 @@
 
 import os
+import sys
 from pathlib import Path
-from datetime import datetime, timezone
 
 import requests
 
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import mm
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    Table,
-    TableStyle,
-)
 
 # --------------------------------------------------
 # CONFIGURATION
 # --------------------------------------------------
 
-OUT = Path("output/Code_Quality_Report.pdf")
-OUT.parent.mkdir(parents=True, exist_ok=True)
+OUTPUT_FILE = Path("output/Code_Quality_Report.pdf")
 
-SONAR_METRICS = [
-    "bugs",
-    "vulnerabilities",
-    "code_smells",
-    "coverage",
-    "duplicated_lines_density",
-    "ncloc",
-    "reliability_rating",
-    "security_rating",
-    "sqale_rating",
-]
+SONAR_HOST_URL = os.getenv("SONAR_HOST_URL", "").rstrip("/")
+SONAR_TOKEN = os.getenv("SONAR_TOKEN", "")
+SONAR_PROJECT_KEY = os.getenv("SONAR_PROJECT_KEY", "")
 
+# Available actions:
+# pdf
+# pdf_issues_breakdown
+# pdf_full_issues_breakdown
 
-def env(name, default="Not configured"):
-    return os.getenv(name) or default
+REPORT_ACTION = os.getenv("BITEGARDEN_REPORT_ACTION", "pdf")
+
+ALLOWED_ACTIONS = {
+    "pdf",
+    "pdf_issues_breakdown",
+    "pdf_full_issues_breakdown",
+}
+
+TIMEOUT = 180
 
 
 # --------------------------------------------------
-# SONARQUBE API
+# VALIDATION
 # --------------------------------------------------
 
-def sonar_get(path, params=None):
-    host = os.getenv("SONAR_HOST_URL", "").rstrip("/")
-    token = os.getenv("SONAR_TOKEN", "")
+def validate_configuration():
 
-    if not host:
-        raise RuntimeError("SONAR_HOST_URL is missing")
+    if not SONAR_HOST_URL:
+        raise RuntimeError("SONAR_HOST_URL is missing.")
 
-    if not token:
-        raise RuntimeError("SONAR_TOKEN is missing")
+    if not SONAR_TOKEN:
+        raise RuntimeError("SONAR_TOKEN is missing.")
 
-    response = requests.get(
-        f"{host}/api/{path}",
+    if not SONAR_PROJECT_KEY:
+        raise RuntimeError("SONAR_PROJECT_KEY is missing.")
+
+    if REPORT_ACTION not in ALLOWED_ACTIONS:
+        raise RuntimeError(
+            f"Invalid BITEGARDEN_REPORT_ACTION: {REPORT_ACTION}. "
+            f"Allowed values: {', '.join(sorted(ALLOWED_ACTIONS))}"
+        )
+
+
+# --------------------------------------------------
+# SONARQUBE SESSION
+# --------------------------------------------------
+
+def create_session():
+
+    session = requests.Session()
+
+    # SonarQube token authentication
+    session.auth = (SONAR_TOKEN, "")
+
+    session.headers.update({
+        "Accept": "application/json, application/pdf",
+        "User-Agent": "GitHub-Actions-Bitegarden-Report",
+    })
+
+    return session
+
+
+# --------------------------------------------------
+# DISCOVER BITeGARDEN API PARAMETERS
+# --------------------------------------------------
+
+def discover_report_parameters(session):
+
+    metadata_url = (
+        f"{SONAR_HOST_URL}/api/webservices/show"
+    )
+
+    params = {
+        "controller": "api/bitegarden/report",
+        "action": REPORT_ACTION,
+    }
+
+    print("Checking bitegarden report API metadata...")
+
+    response = session.get(
+        metadata_url,
         params=params,
-        auth=(token, ""),
         timeout=30,
     )
 
     response.raise_for_status()
-    return response.json()
 
+    metadata = response.json()
 
-def fetch_sonar_data():
-    project = os.getenv("SONAR_PROJECT_KEY", "")
+    web_service = metadata.get("webService", {})
 
-    measures = {}
-    issues = []
-    gate = "UNKNOWN"
+    actions = web_service.get("actions", [])
 
-    if not project:
-        return (
-            {"API note": "SONAR_PROJECT_KEY is missing"},
-            issues,
-            gate,
-        )
-
-    # Fetch project metrics
-    try:
-        data = sonar_get(
-            "measures/component",
-            {
-                "component": project,
-                "metricKeys": ",".join(SONAR_METRICS),
-            },
-        )
-
-        measures = {
-            item["metric"]: item.get("value", "N/A")
-            for item in data.get("component", {}).get("measures", [])
-        }
-
-    except Exception as exc:
-        measures["API note"] = (
-            f"Could not retrieve measures: {exc}"
-        )
-
-    # Fetch open issues
-    try:
-        issue_data = sonar_get(
-            "issues/search",
-            {
-                "componentKeys": project,
-                "ps": 20,
-                "resolved": "false",
-            },
-        )
-
-        issues = issue_data.get("issues", [])
-
-    except Exception as exc:
-        measures["Issues API note"] = (
-            f"Could not retrieve issues: {exc}"
-        )
-
-    # Fetch Quality Gate status
-    try:
-        gate_data = sonar_get(
-            "qualitygates/project_status",
-            {"projectKey": project},
-        )
-
-        gate = gate_data.get(
-            "projectStatus", {}
-        ).get("status", "UNKNOWN")
-
-    except Exception as exc:
-        measures["Quality Gate API note"] = (
-            f"Could not retrieve Quality Gate: {exc}"
-        )
-
-    return measures, issues, gate
-
-
-# --------------------------------------------------
-# PDF FORMATTING
-# --------------------------------------------------
-
-def create_pdf(measures, issues, gate):
-
-    build_exit = os.getenv("MAVEN_EXIT_CODE", "1")
-    build_status = (
-        "PASSED" if build_exit == "0" else "FAILED"
-    )
-
-    overall = (
-        "PASSED"
-        if build_status == "PASSED" and gate == "OK"
-        else "FAILED / REVIEW REQUIRED"
-    )
-
-    styles = getSampleStyleSheet()
-
-    styles.add(
-        ParagraphStyle(
-            name="Small",
-            parent=styles["BodyText"],
-            fontSize=8,
-            leading=11,
-        )
-    )
-
-    styles.add(
-        ParagraphStyle(
-            name="TableText",
-            parent=styles["BodyText"],
-            fontSize=7,
-            leading=9,
-            wordWrap="CJK",
-        )
-    )
-
-    story = [
-        Paragraph("Code Quality Report", styles["Title"]),
-        Paragraph(
-            f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-            styles["Small"],
+    action = next(
+        (
+            item for item in actions
+            if item.get("key") == REPORT_ACTION
         ),
-        Spacer(1, 7 * mm),
-    ]
-
-    # Execution summary
-    metadata = [
-        ["Repository", env("GITHUB_REPOSITORY")],
-        ["Branch / ref", env("GITHUB_REF_NAME")],
-        ["Commit", env("GITHUB_SHA")],
-        ["Triggered by", env("GITHUB_ACTOR")],
-        ["Workflow run", env("GITHUB_RUN_ID")],
-        ["Build + test + analysis", build_status],
-        ["SonarQube Quality Gate", gate],
-        ["Overall result", overall],
-    ]
-
-    table = Table(
-        metadata,
-        colWidths=[52 * mm, 120 * mm],
+        None,
     )
 
-    table.setStyle(
-        TableStyle([
-            (
-                "BACKGROUND",
-                (0, 0),
-                (0, -1),
-                colors.HexColor("#EAF0F6"),
-            ),
-            (
-                "GRID",
-                (0, 0),
-                (-1, -1),
-                0.4,
-                colors.HexColor("#B8C4D1"),
-            ),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("PADDING", (0, 0), (-1, -1), 7),
-            ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
-        ])
-    )
+    if not action:
+        raise RuntimeError(
+            f"bitegarden action '{REPORT_ACTION}' "
+            "was not found in SonarQube API metadata."
+        )
 
-    story += [
-        Paragraph("Execution summary", styles["Heading2"]),
-        table,
-        Spacer(1, 6 * mm),
-    ]
-
-    # SonarQube metrics
-    story.append(
-        Paragraph("SonarQube metrics", styles["Heading2"])
-    )
-
-    metric_rows = [["Metric", "Value"]]
-
-    labels = {
-        "bugs": "Bugs",
-        "vulnerabilities": "Vulnerabilities",
-        "code_smells": "Code smells",
-        "coverage": "Coverage (%)",
-        "duplicated_lines_density": "Duplicated lines (%)",
-        "ncloc": "Lines of code",
-        "reliability_rating": "Reliability rating",
-        "security_rating": "Security rating",
-        "sqale_rating": "Maintainability rating",
+    available_params = {
+        item.get("key")
+        for item in action.get("params", [])
+        if item.get("key")
     }
 
-    for key, label in labels.items():
-        metric_rows.append([
-            label,
-            str(measures.get(key, "N/A")),
-        ])
-
-    for key in (
-        "API note",
-        "Issues API note",
-        "Quality Gate API note",
-    ):
-        if key in measures:
-            metric_rows.append([
-                key,
-                Paragraph(
-                    str(measures[key])[:500],
-                    styles["TableText"],
-                ),
-            ])
-
-    mt = Table(
-        metric_rows,
-        colWidths=[75 * mm, 97 * mm],
-        repeatRows=1,
+    print(
+        "Available bitegarden parameters:",
+        ", ".join(sorted(available_params)),
     )
 
-    mt.setStyle(
-        TableStyle([
-            (
-                "BACKGROUND",
-                (0, 0),
-                (-1, 0),
-                colors.HexColor("#23395B"),
-            ),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            (
-                "GRID",
-                (0, 0),
-                (-1, -1),
-                0.4,
-                colors.HexColor("#B8C4D1"),
-            ),
-            (
-                "ROWBACKGROUNDS",
-                (0, 1),
-                (-1, -1),
-                [colors.white, colors.HexColor("#F5F7FA")],
-            ),
-            ("PADDING", (0, 0), (-1, -1), 6),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ])
-    )
+    return available_params
 
-    story += [
-        mt,
-        Spacer(1, 6 * mm),
-        Paragraph("Open issues (up to 20)", styles["Heading2"]),
+
+# --------------------------------------------------
+# BUILD REPORT PARAMETERS
+# --------------------------------------------------
+
+def build_report_parameters(available_params):
+
+    # Support different parameter names exposed by
+    # different bitegarden plugin releases.
+
+    project_candidates = [
+        "projectKey",
+        "project",
+        "key",
     ]
 
-    # Open issues
-    if issues:
-
-        rows = [
-            ["Type", "Severity", "Component", "Message"]
-        ]
-
-        for issue in issues:
-            rows.append([
-                str(issue.get("type", "")),
-                str(issue.get("severity", "")),
-                Paragraph(
-                    str(
-                        issue.get("component", "").split(":")[-1]
-                    )[:100],
-                    styles["TableText"],
-                ),
-                Paragraph(
-                    str(issue.get("message", ""))[:300],
-                    styles["TableText"],
-                ),
-            ])
-
-        it = Table(
-            rows,
-            colWidths=[
-                25 * mm,
-                25 * mm,
-                52 * mm,
-                70 * mm,
-            ],
-            repeatRows=1,
-        )
-
-        it.setStyle(
-            TableStyle([
-                (
-                    "BACKGROUND",
-                    (0, 0),
-                    (-1, 0),
-                    colors.HexColor("#23395B"),
-                ),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-                ("FONTSIZE", (0, 0), (-1, -1), 7),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("PADDING", (0, 0), (-1, -1), 4),
-            ])
-        )
-
-        story.append(it)
-
-    else:
-        story.append(
-            Paragraph(
-                "No open issues returned, or issue details were unavailable.",
-                styles["BodyText"],
-            )
-        )
-
-    # Report notes
-    story += [
-        Spacer(1, 7 * mm),
-        Paragraph("Report notes", styles["Heading2"]),
-        Paragraph(
-            "This report is generated from the current GitHub Actions "
-            "run and SonarQube Web API. SonarQube metrics can be "
-            "unavailable if analysis did not complete, the token lacks "
-            "permissions, or the project key or URL is incorrect. "
-            "Review workflow logs and the SonarQube project dashboard "
-            "before making release decisions.",
-            styles["Small"],
+    project_parameter = next(
+        (
+            name for name in project_candidates
+            if name in available_params
         ),
-        Spacer(1, 3 * mm),
-        Paragraph(
-            f"SonarQube project: {env('SONAR_PROJECT_KEY')}",
-            styles["Small"],
-        ),
-        Paragraph(
-            f"Dashboard: {env('SONAR_HOST_URL')}/dashboard?id={env('SONAR_PROJECT_KEY')}",
-            styles["Small"],
-        ),
-    ]
-
-    # Generate PDF
-    document = SimpleDocTemplate(
-        str(OUT),
-        pagesize=A4,
-        rightMargin=16 * mm,
-        leftMargin=16 * mm,
-        topMargin=15 * mm,
-        bottomMargin=15 * mm,
+        None,
     )
 
-    document.build(story)
+    if not project_parameter:
+        raise RuntimeError(
+            "Could not identify the project parameter "
+            "for the bitegarden report endpoint. "
+            "Check the API metadata returned by "
+            "/api/webservices/show."
+        )
 
-    print(f"Created PDF successfully: {OUT}")
+    params = {
+        project_parameter: SONAR_PROJECT_KEY
+    }
+
+    # Include branch only when the plugin exposes it.
+    branch = os.getenv("SONAR_BRANCH", "")
+
+    if branch and "branch" in available_params:
+        params["branch"] = branch
+
+    # Include pull request only when supported.
+    pull_request = os.getenv("SONAR_PULL_REQUEST", "")
+
+    if pull_request and "pullRequest" in available_params:
+        params["pullRequest"] = pull_request
+
+    return params
+
+
+# --------------------------------------------------
+# DOWNLOAD BITeGARDEN PDF
+# --------------------------------------------------
+
+def download_report(session, report_params):
+
+    report_url = (
+        f"{SONAR_HOST_URL}/api/bitegarden/report/"
+        f"{REPORT_ACTION}"
+    )
+
+    print("----------------------------------------")
+    print("BITEGARDEN PDF REPORT GENERATION")
+    print("----------------------------------------")
+
+    print(f"SonarQube URL: {SONAR_HOST_URL}")
+    print(f"Project key: {SONAR_PROJECT_KEY}")
+    print(f"Report type: {REPORT_ACTION}")
+
+    response = session.get(
+        report_url,
+        params=report_params,
+        headers={"Accept": "application/pdf"},
+        timeout=TIMEOUT,
+    )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"bitegarden report request failed. "
+            f"HTTP status: {response.status_code}. "
+            f"Response: {response.text[:1000]}"
+        )
+
+    # Validate that the server actually returned a PDF.
+    if not response.content.startswith(b"%PDF-"):
+        content_type = response.headers.get(
+            "Content-Type",
+            "Unknown",
+        )
+
+        raise RuntimeError(
+            "The bitegarden endpoint did not return a valid PDF. "
+            f"Content-Type: {content_type}. "
+            f"Response: {response.text[:1000]}"
+        )
+
+    OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_file = OUTPUT_FILE.with_suffix(".tmp")
+
+    try:
+        temporary_file.write_bytes(response.content)
+        temporary_file.replace(OUTPUT_FILE)
+
+    finally:
+        if temporary_file.exists():
+            temporary_file.unlink()
+
+    print("----------------------------------------")
+    print("PDF REPORT GENERATED SUCCESSFULLY")
+    print("----------------------------------------")
+
+    print(f"Output: {OUTPUT_FILE}")
+    print(f"File size: {OUTPUT_FILE.stat().st_size} bytes")
 
 
 # --------------------------------------------------
@@ -410,8 +256,32 @@ def create_pdf(measures, issues, gate):
 # --------------------------------------------------
 
 def main():
-    measures, issues, gate = fetch_sonar_data()
-    create_pdf(measures, issues, gate)
+
+    try:
+        validate_configuration()
+
+        session = create_session()
+
+        available_params = discover_report_parameters(
+            session
+        )
+
+        report_params = build_report_parameters(
+            available_params
+        )
+
+        download_report(
+            session,
+            report_params,
+        )
+
+    except requests.exceptions.RequestException as exc:
+        print(f"SonarQube connection error: {exc}")
+        sys.exit(1)
+
+    except Exception as exc:
+        print(f"PDF generation failed: {exc}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,6 @@ concurrency:
   group: code-quality-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Use PowerShell 7
 defaults:
   run:
     shell: pwsh
@@ -72,7 +71,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # 5. Verify environment
+      # 5. Verify runner environment
       - name: Verify runner environment
         run: |
           Write-Host "Runner OS: $env:RUNNER_OS"
@@ -105,7 +104,7 @@ jobs:
 
           python -m pip install --upgrade pip
 
-          python -m pip install reportlab requests
+          python -m pip install requests
 
       # 7. Maven Build and SonarQube Analysis
       - name: Build, test and run SonarQube analysis
@@ -154,11 +153,9 @@ jobs:
           finally {
               Write-Host "Maven exit code: $result"
 
-              # Save exit code as GitHub Actions step output
               Add-Content -Path $env:GITHUB_OUTPUT `
                 -Value "exit_code=$result" -Encoding utf8
 
-              # Also save exit code for subsequent steps
               Add-Content -Path $env:GITHUB_ENV `
                 -Value "MAVEN_EXIT_CODE=$result" -Encoding utf8
           }
@@ -166,8 +163,8 @@ jobs:
           # Continue to PDF and email even if analysis fails
           exit 0
 
-      # 8. Generate PDF report
-      - name: Generate PDF report
+      # 8. Generate bitegarden PDF report
+      - name: Generate bitegarden PDF report
         id: pdf
         if: always()
 
@@ -176,23 +173,37 @@ jobs:
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
 
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
+          BITEGARDEN_REPORT_ACTION: pdf
 
         run: |
           New-Item -ItemType Directory -Force -Path output | Out-Null
 
+          # Remove an old PDF so a failed generation
+          # cannot accidentally upload a previous report.
+          if (Test-Path "output/Code_Quality_Report.pdf") {
+              Remove-Item "output/Code_Quality_Report.pdf" -Force
+          }
+
           python scripts/generate_report.py
 
-          if (!(Test-Path "output/Code_Quality_Report.pdf")) {
+          if ($LASTEXITCODE -ne 0) {
+              throw "Bitegarden PDF generation failed."
+          }
+
+          $report = "output/Code_Quality_Report.pdf"
+
+          if (!(Test-Path $report)) {
               throw "PDF report was not generated."
           }
 
-          Write-Host "PDF report generated successfully."
+          $file = Get-Item $report
+
+          if ($file.Length -lt 1000) {
+              throw "Generated PDF is unexpectedly small."
+          }
+
+          Write-Host "Bitegarden PDF generated successfully."
+          Write-Host "PDF size: $($file.Length) bytes"
 
       # 9. Upload PDF artifact
       - name: Upload PDF artifact
@@ -230,6 +241,10 @@ jobs:
         run: |
           python scripts/email_report.py
 
+          if ($LASTEXITCODE -ne 0) {
+              throw "Email delivery failed."
+          }
+
           Write-Host "Email delivery completed successfully."
 
       # 11. Final pipeline validation
@@ -252,7 +267,6 @@ jobs:
           Write-Host "PDF Status: $env:PDF_STATUS"
           Write-Host "Email Status: $env:EMAIL_STATUS"
 
-          # Check Maven and SonarQube
           if ($env:MAVEN_EXIT_CODE -ne "0") {
               Write-Host "FAILED: Build, tests, SonarQube or Quality Gate."
               $failed = $true
@@ -261,7 +275,6 @@ jobs:
               Write-Host "SUCCESS: Maven and SonarQube."
           }
 
-          # Check PDF generation
           if ($env:PDF_STATUS -ne "success") {
               Write-Host "FAILED: PDF generation."
               $failed = $true
@@ -270,7 +283,6 @@ jobs:
               Write-Host "SUCCESS: PDF generation."
           }
 
-          # Check email delivery
           if ($env:EMAIL_STATUS -ne "success") {
               Write-Host "FAILED: Email delivery or email step skipped."
               $failed = $true
