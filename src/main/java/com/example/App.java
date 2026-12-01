@@ -1,14 +1,20 @@
-package com.example;
-
-public class App {
-    public String greeting(String name) {
-        if (name == null || name.isBlank()) {
-            return "Hello, guest!";
-        }
-        return "Hello, " + name.trim() + "!";
-    }
+public class WrongCode {
 
     public static void main(String[] args) {
-        System.out.println(new App().greeting("developer"));
+
+        int a = 10;
+        int b = 0;
+
+        int result = a / b; // Bug: Division by zero
+
+        String name = new String("Sumit"); // Code smell
+
+        if (name == "Sumit") {
+            System.out.println("Welcome");
+        }
+
+        String password = "admin123"; // Hardcoded credential
+
+        System.out.println(result);
     }
 }
