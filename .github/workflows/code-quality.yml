@@ -163,7 +163,7 @@ jobs:
           # Continue to PDF and email even if analysis fails
           exit 0
 
-      # 8. Generate bitegarden PDF report
+      # 8. Generate Bitegarden PDF report
       - name: Generate bitegarden PDF report
         id: pdf
         if: always()
@@ -172,14 +172,30 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
           SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
-
           BITEGARDEN_REPORT_ACTION: pdf
 
         run: |
+          Write-Host "Checking PDF configuration..."
+
+          if ([string]::IsNullOrWhiteSpace($env:SONAR_TOKEN)) {
+              throw "SONAR_TOKEN secret is missing."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:SONAR_HOST_URL)) {
+              throw "SONAR_HOST_URL variable is missing."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:SONAR_PROJECT_KEY)) {
+              throw "SONAR_PROJECT_KEY variable is missing."
+          }
+
+          Write-Host "SonarQube URL: $env:SONAR_HOST_URL"
+          Write-Host "Project Key: $env:SONAR_PROJECT_KEY"
+          Write-Host "Authentication Token: Configured"
+
           New-Item -ItemType Directory -Force -Path output | Out-Null
 
-          # Remove an old PDF so a failed generation
-          # cannot accidentally upload a previous report.
+          # Remove old PDF before generation
           if (Test-Path "output/Code_Quality_Report.pdf") {
               Remove-Item "output/Code_Quality_Report.pdf" -Force
           }
@@ -267,6 +283,7 @@ jobs:
           Write-Host "PDF Status: $env:PDF_STATUS"
           Write-Host "Email Status: $env:EMAIL_STATUS"
 
+          # Maven validation
           if ($env:MAVEN_EXIT_CODE -ne "0") {
               Write-Host "FAILED: Build, tests, SonarQube or Quality Gate."
               $failed = $true
@@ -275,6 +292,7 @@ jobs:
               Write-Host "SUCCESS: Maven and SonarQube."
           }
 
+          # PDF validation
           if ($env:PDF_STATUS -ne "success") {
               Write-Host "FAILED: PDF generation."
               $failed = $true
@@ -283,12 +301,17 @@ jobs:
               Write-Host "SUCCESS: PDF generation."
           }
 
-          if ($env:EMAIL_STATUS -ne "success") {
-              Write-Host "FAILED: Email delivery or email step skipped."
+          # Email validation
+          if ($env:EMAIL_STATUS -eq "success") {
+              Write-Host "SUCCESS: Email delivery."
+          }
+          elseif ($env:EMAIL_STATUS -eq "skipped") {
+              Write-Host "SKIPPED: Email was not attempted because PDF generation failed."
               $failed = $true
           }
           else {
-              Write-Host "SUCCESS: Email delivery."
+              Write-Host "FAILED: Email delivery."
+              $failed = $true
           }
 
           Write-Host "=================================="

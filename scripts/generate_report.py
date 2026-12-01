@@ -18,10 +18,10 @@ SONAR_PROJECT_KEY = os.getenv("SONAR_PROJECT_KEY", "")
 
 REPORT_ACTION = os.getenv("BITEGARDEN_REPORT_ACTION", "pdf")
 
-# Optional Bitegarden parameters
 BITEGARDEN_RESOURCE = os.getenv(
     "BITEGARDEN_RESOURCE", SONAR_PROJECT_KEY
 )
+
 BITEGARDEN_MODE = os.getenv("BITEGARDEN_MODE", "")
 BITEGARDEN_TASK_ID = os.getenv("BITEGARDEN_TASK_ID", "")
 
@@ -75,9 +75,10 @@ def create_session():
 
     session = requests.Session()
 
-    session.auth = (SONAR_TOKEN, "")
-
+    # Use the same Bearer authentication that succeeded
+    # in the PowerShell API test.
     session.headers.update({
+        "Authorization": f"Bearer {SONAR_TOKEN}",
         "Accept": "application/json",
         "User-Agent": "GitHub-Actions-Bitegarden-Report",
     })
@@ -119,6 +120,19 @@ def check_sonarqube(session):
         version_response.text.strip()
     )
 
+    # Verify the token before report generation.
+    auth_response = session.get(
+        f"{SONAR_HOST_URL}/api/authentication/validate",
+        timeout=30,
+    )
+
+    auth_response.raise_for_status()
+
+    if not auth_response.json().get("valid"):
+        raise RuntimeError("SonarQube token authentication failed.")
+
+    print("SonarQube authentication: VALID")
+
 
 # ==================================================
 # DISCOVER BITEGARDEN API
@@ -145,8 +159,6 @@ def discover_report_action(session):
             service.get("path", "")
         ).strip("/")
 
-        # Only select the main project-report service.
-        # Exclude report_rules.
         if service_path != PROJECT_REPORT_SERVICE:
             continue
 
@@ -213,8 +225,6 @@ def build_report_parameters(action):
         "pullRequest": SONAR_PULL_REQUEST,
     }
 
-    # Resource is the project/resource identifier
-    # exposed by the discovered main report endpoint.
     if "resource" not in available:
 
         raise RuntimeError(
@@ -229,7 +239,6 @@ def build_report_parameters(action):
         if key in available and value:
             params[key] = value
 
-    # Validate parameters explicitly marked as required.
     missing_required = []
 
     for key, definition in available.items():
@@ -243,9 +252,6 @@ def build_report_parameters(action):
         raise RuntimeError(
             "Missing required Bitegarden parameters: "
             + ", ".join(missing_required)
-            + ". Configure the corresponding BITEGARDEN_* "
-              "environment variables using the installed plugin "
-              "API documentation."
         )
 
     return params
@@ -305,17 +311,21 @@ def download_report(session, service):
 
     if not response.ok:
 
+        try:
+            error_details = response.json()
+        except ValueError:
+            error_details = response.text[:1000]
+
         raise RuntimeError(
             f"Bitegarden API failed: HTTP "
             f"{response.status_code}. "
-            f"Response: {response.text[:1000]}"
+            f"Response: {error_details}"
         )
 
-    # Validate actual PDF content.
     if not response.content.startswith(b"%PDF-"):
 
         raise RuntimeError(
-            "Bitegarden did not return a PDF file. "
+            "Bitegarden did not return a valid PDF. "
             f"Content-Type: "
             f"{response.headers.get('Content-Type')}. "
             f"Response: {response.text[:500]}"
@@ -327,13 +337,11 @@ def download_report(session, service):
             "Generated PDF is unexpectedly small."
         )
 
-    # Create output directory.
     OUTPUT_FILE.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    # Write temporary file before replacing final report.
     temporary_file = OUTPUT_FILE.with_suffix(".tmp")
 
     try:
@@ -384,6 +392,9 @@ def main():
         )
 
         print(f"HTTP ERROR: {status}: {exc}")
+
+        if exc.response is not None:
+            print("Server response:", exc.response.text[:1000])
 
         sys.exit(1)
 
